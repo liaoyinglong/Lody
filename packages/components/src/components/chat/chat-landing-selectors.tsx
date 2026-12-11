@@ -183,6 +183,7 @@ export interface BranchSelectorProps {
   disableClientFilter?: boolean;
   onReachEnd?: () => void;
   footer?: ReactNode;
+  truncateOptionLabel?: boolean;
 }
 
 /**
@@ -209,6 +210,7 @@ export function BranchSelector({
   disableClientFilter = false,
   onReachEnd,
   footer,
+  truncateOptionLabel = false,
 }: BranchSelectorProps) {
   const showTriggerLoading = loading && options.length === 0 && !value;
   return (
@@ -257,7 +259,14 @@ export function BranchSelector({
             !!option.description && composerSurface.rowTextStacked
           )}
         >
-          <span {...stylex.props(composerSurface.rowLabelWrap)}>{option.label}</span>
+          <span
+            {...stylex.props(
+              truncateOptionLabel ? composerSurface.rowLabel : composerSurface.rowLabelWrap
+            )}
+            title={truncateOptionLabel ? option.label : undefined}
+          >
+            {option.label}
+          </span>
           {option.description && (
             <span {...stylex.props(composerSurface.rowDescription)}>{option.description}</span>
           )}

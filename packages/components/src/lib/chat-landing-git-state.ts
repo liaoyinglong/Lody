@@ -280,3 +280,37 @@ export function isLocalProjectMachineOffline(args: {
   if (!args.targetMachine) return false;
   return args.presenceSynced && !args.isMachineOnline(args.projectMachineId);
 }
+
+export function formatShortWorktreePath(worktreePath: string): string {
+  const segments = worktreePath.split(/[/\\]/).filter(Boolean);
+  return segments.length > 2 ? `…/${segments.slice(-2).join('/')}` : worktreePath;
+}
+
+/**
+ * Builds existing-worktree selector options showing only branch names by default,
+ * attaching a shortened folder path as secondary description only when multiple
+ * worktrees share the same branch label.
+ */
+export function buildExistingWorktreeOptions(args: {
+  worktrees: readonly LocalProjectWorktreeInfo[];
+  mainOptionLabel: string;
+  detachedHeadLabel: string;
+}): Array<{ value: string; label: string; description?: string }> {
+  const labelCounts = new Map<string, number>();
+  for (const worktree of args.worktrees) {
+    const branchLabel = worktree.branch ?? args.detachedHeadLabel;
+    labelCounts.set(branchLabel, (labelCounts.get(branchLabel) ?? 0) + 1);
+  }
+  return [
+    { value: '__main__', label: args.mainOptionLabel },
+    ...args.worktrees.map((worktree) => {
+      const branchLabel = worktree.branch ?? args.detachedHeadLabel;
+      const hasDuplicateLabel = (labelCounts.get(branchLabel) ?? 0) > 1;
+      return {
+        value: worktree.path,
+        label: branchLabel,
+        ...(hasDuplicateLabel ? { description: formatShortWorktreePath(worktree.path) } : {}),
+      };
+    }),
+  ];
+}

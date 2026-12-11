@@ -16,6 +16,7 @@ import {
   getSharingReviewTeamLooksEmpty,
   isChatLandingMachineReachable,
 } from '../src/components/chat/chat-landing-derived';
+import { buildExistingWorktreeOptions } from '../src/lib/chat-landing-git-state';
 
 const onlineMachineIds = new Set(['github-runner']);
 const isMachineOnline = (machineId: string) => onlineMachineIds.has(machineId);
@@ -661,5 +662,45 @@ describe('getChatLandingSelectedMachineState', () => {
 
   it('reports no selection for a machine this workspace no longer shows', () => {
     expect(stateFor('offline', 'deleted-machine')).toBe('none');
+  });
+});
+
+describe('buildExistingWorktreeOptions', () => {
+  it('shows branch-only labels when worktree branches are unique', () => {
+    const options = buildExistingWorktreeOptions({
+      worktrees: [
+        { path: '/repo/worktrees/feat-a', branch: 'feat/a', isMain: false },
+        { path: '/repo/worktrees/feat-b', branch: 'feat/b', isMain: false },
+      ],
+      mainOptionLabel: 'Main directory (main)',
+      detachedHeadLabel: 'Detached HEAD',
+    });
+
+    expect(options).toEqual([
+      { value: '__main__', label: 'Main directory (main)' },
+      { value: '/repo/worktrees/feat-a', label: 'feat/a' },
+      { value: '/repo/worktrees/feat-b', label: 'feat/b' },
+    ]);
+  });
+
+  it('attaches shortened path only to duplicate branch or detached labels', () => {
+    const options = buildExistingWorktreeOptions({
+      worktrees: [
+        { path: '/Users/dev/work/d-a-c/wt-1', branch: 'feat/shared', isMain: false },
+        { path: '/Users/dev/work/d-a-c/wt-2', branch: 'feat/shared', isMain: false },
+        { path: '/Users/dev/work/d-a-c/wt-3', branch: 'feat/unique', isMain: false },
+        { path: '/Users/dev/work/d-a-c/wt-4', branch: null, isMain: false },
+      ],
+      mainOptionLabel: 'Main directory',
+      detachedHeadLabel: 'Detached HEAD',
+    });
+
+    expect(options).toEqual([
+      { value: '__main__', label: 'Main directory' },
+      { value: '/Users/dev/work/d-a-c/wt-1', label: 'feat/shared', description: '…/d-a-c/wt-1' },
+      { value: '/Users/dev/work/d-a-c/wt-2', label: 'feat/shared', description: '…/d-a-c/wt-2' },
+      { value: '/Users/dev/work/d-a-c/wt-3', label: 'feat/unique' },
+      { value: '/Users/dev/work/d-a-c/wt-4', label: 'Detached HEAD' },
+    ]);
   });
 });

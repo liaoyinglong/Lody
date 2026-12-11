@@ -232,6 +232,7 @@ import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import {
   LOCAL_PROJECT_BRANCH_PAGE_SIZE,
   LocalProjectBranchSwrCache,
+  buildExistingWorktreeOptions,
   deriveLocalProjectGitStateFromMeta,
   getLocalProjectBranchLabel,
   getLocalProjectGitStateLoadKey,
@@ -4696,16 +4697,16 @@ function WorkspaceChatLanding({
     [visibleLocalProjectMap]
   );
   const existingWorktreePickerNode =
-    contextType === 'local' &&
-    selectedLocalProject &&
-    effectiveWorkdirMode !== 'worktree' &&
-    existingWorktrees.length > 0 ? (
+    contextType === 'local' && selectedLocalProject && existingWorktrees.length > 0 ? (
       <span {...stylex.props(landingStyles.branchSlot)}>
         <BranchSelector
           key={`existing-worktree:${selectedLocalProject.localProjectId}`}
           value={selectedExistingWorktree ? selectedExistingWorktree.path : '__main__'}
           onChange={(nextValue) => {
             if (!activeLocalProjectId) return;
+            if (effectiveWorkdirMode === 'worktree') {
+              handleWorkdirModeChange('local');
+            }
             if (nextValue === '__main__') {
               setSelectedExistingWorktreeState(null);
             } else {
@@ -4715,37 +4716,26 @@ function WorkspaceChatLanding({
               });
             }
           }}
-          options={[
-            {
-              value: '__main__',
-              label:
-                activeLocalGitState?.git && activeLocalGitState.currentBranch
-                  ? `${t('chat.workdir.mainDirectory', 'Main directory')} (${getLocalProjectBranchLabel(
-                      activeLocalGitState.currentBranch,
-                      {
-                        local: t('chat.branchLocal'),
-                        remote: t('chat.branchRemote'),
-                      }
-                    )})`
-                  : t('chat.workdir.mainDirectory', 'Main directory'),
-            },
-            ...existingWorktrees.map((worktree) => {
-              const branchLabel =
-                worktree.branch ?? t('chat.workdir.detachedHead', 'Detached HEAD');
-              const segments = worktree.path.split(/[/\\]/).filter(Boolean);
-              const shortPath =
-                segments.length > 2 ? `…/${segments.slice(-2).join('/')}` : worktree.path;
-              return {
-                value: worktree.path,
-                label: `${branchLabel} · ${shortPath}`,
-              };
-            }),
-          ]}
+          options={buildExistingWorktreeOptions({
+            worktrees: existingWorktrees,
+            mainOptionLabel:
+              activeLocalGitState?.git && activeLocalGitState.currentBranch
+                ? `${t('chat.workdir.mainDirectory', 'Main directory')} (${getLocalProjectBranchLabel(
+                    activeLocalGitState.currentBranch,
+                    {
+                      local: t('chat.branchLocal'),
+                      remote: t('chat.branchRemote'),
+                    }
+                  )})`
+                : t('chat.workdir.mainDirectory', 'Main directory'),
+            detachedHeadLabel: t('chat.workdir.detachedHead', 'Detached HEAD'),
+          })}
           placeholder={t('chat.workdir.existingWorktree', 'Existing worktree')}
           searchPlaceholder={t('chat.workdir.searchWorktrees', 'Search worktrees')}
           emptyText={t('chat.workdir.noWorktrees', 'No worktrees found')}
           xstyle={landingStyles.branchTrigger}
           contentXstyle={landingStyles.existingWorktreeContent}
+          truncateOptionLabel
         />
       </span>
     ) : null;
