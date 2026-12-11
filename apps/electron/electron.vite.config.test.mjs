@@ -95,3 +95,15 @@ test('Cloud gives main and renderer the same Streams WebSocket setting', async (
     assert.equal(built.renderer.define[`import.meta.env.${key}`], JSON.stringify(expected))
   }
 })
+
+test('OSS main build bundles workspace TypeScript packages', async (t) => {
+  const old = { ...process.env }
+  t.after(() => {
+    process.env = old
+  })
+  delete process.env.VITE_LODY_PLATFORM
+  const built = await config('oss')
+  const exclude = built.main.build.externalizeDeps.exclude
+  assert.ok(exclude.includes('@lody/cloud-api'))
+  assert.ok(exclude.includes('@lody/loro-streams-rpc'))
+})

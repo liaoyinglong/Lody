@@ -106,6 +106,8 @@ export default defineConfig((context) => {
             '@devframes/hub',
             '@devframes/json-render',
             '@lody/cli-supervisor',
+            '@lody/cloud-api',
+            '@lody/loro-streams-rpc',
             '@lody/platform',
             '@lody/shared',
             'devframe',
