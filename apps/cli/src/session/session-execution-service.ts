@@ -809,6 +809,8 @@ export type SessionExecutionServiceDeps = {
     phase?: SessionActivePresencePhase | null
   ) => Effect.Effect<SessionActivePresenceLease, unknown, Scope.Scope>;
   clearSessionActivePresence: (sessionId: SessionId) => void;
+  onTurnStarted?: (sessionId: SessionId) => void;
+  onTurnReleased?: (sessionId: SessionId) => void;
   setSessionActivePresencePhase: (
     sessionId: SessionId,
     phase: SessionActivePresencePhase | null,
@@ -3723,6 +3725,7 @@ export class SessionExecutionService {
       )
     );
     if (!handle) return undefined;
+    this.deps.onTurnStarted?.(options.sessionId);
     this.syncTurnWorkHold(handle.data);
     this.releasedTurnBySession.delete(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
@@ -3889,6 +3892,7 @@ export class SessionExecutionService {
       if (this.canContinueAfterRelease(runtime)) this.releasedTurnBySession.set(sessionId, runtime);
       else this.releasedTurnBySession.delete(sessionId);
       daemonLossObserver.changed();
+      this.deps.onTurnReleased?.(sessionId);
     }
     // Safety net: drop per-turn analytics state if the turn ended without a
     // completed/failed capture (e.g. cancellation), so the map cannot leak.
@@ -4953,10 +4957,11 @@ export class SessionExecutionService {
    * (`syncTimeoutMs` in the helper), so an inherited long sync cannot stall
    * the turn beyond ~4 × (1.5s + 400ms).
    */
-  private resolveLocalProjectWorkdirForTurn(
-    localProjectId: LocalProjectId
+  private async resolveLocalProjectWorkdirForTurn(
+    localProjectId: LocalProjectId,
+    existingWorktreePath?: string
   ): Promise<string | null> {
-    return resolveWorkspaceLocalProjectRootPathWithRetry(
+    const rootPath = await resolveWorkspaceLocalProjectRootPathWithRetry(
       this.deps.workspaceDocument.repo,
       this.deps.workspaceId,
       this.deps.machineId,
@@ -4975,6 +4980,15 @@ export class SessionExecutionService {
           ),
       }
     );
+    if (!rootPath) return null;
+    if (existingWorktreePath) {
+      const validated = await localProjectsLegacy.resolveLocalProjectExistingWorktreeAtRootPath(
+        rootPath,
+        existingWorktreePath
+      );
+      return validated.path;
+    }
+    return rootPath;
   }
 
   private async handleTurnError(
@@ -7848,9 +7862,14 @@ export class SessionExecutionService {
           : current;
       project = project ?? self.resolveProjectFromMeta(meta, message.project?.branch);
       const localProjectId = project?.kind === 'local' ? project.localProjectId : undefined;
+      const existingWorktreePath =
+        project?.kind === 'local' && project.useWorktree !== true
+          ? project.worktreePath?.trim() || undefined
+          : undefined;
       const restoreWorkdir = localProjectId
-        ? ((yield* self.tryPromise(() => self.resolveLocalProjectWorkdirForTurn(localProjectId))) ??
-          undefined)
+        ? ((yield* self.tryPromise(() =>
+            self.resolveLocalProjectWorkdirForTurn(localProjectId, existingWorktreePath)
+          )) ?? undefined)
         : undefined;
       if (project?.kind === 'local' && !restoreWorkdir) {
         const missingMessage = `Local project not found in workspace: ${project.localProjectId}`;
@@ -8982,9 +9001,16 @@ export class SessionExecutionService {
       { tier: 'A' }
     );
     let project = message.project;
+    const existingWorktreePath =
+      project?.kind === 'local' && project.useWorktree !== true
+        ? project.worktreePath?.trim() || undefined
+        : undefined;
     const workdir =
       project?.kind === 'local'
-        ? ((await this.resolveLocalProjectWorkdirForTurn(project.localProjectId)) ?? undefined)
+        ? ((await this.resolveLocalProjectWorkdirForTurn(
+            project.localProjectId,
+            existingWorktreePath
+          )) ?? undefined)
         : undefined;
     this.deps.logger.info(`Session create received: ${sessionId}`);
 

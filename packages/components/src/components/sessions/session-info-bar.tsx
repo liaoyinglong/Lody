@@ -2,12 +2,17 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@/lib/utils';
-import { LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
+import { Flame, LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
+import { Popover } from '@lody/ui/popover';
+import { Switch } from '@lody/ui/switch';
+import { Tooltip } from '@lody/ui/tooltip';
 import type {
+  AgentConfigId,
   PendingScheduledTask,
   LineChange,
+  SessionContextWindowUsage,
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
@@ -15,6 +20,17 @@ import type {
   SessionPullRequestView,
 } from '@lody/shared';
 import { hasWorkspaceChanges, sanitizeGoalObjective } from '@lody/shared';
+import { formatCompactNumber } from '@/lib/format-compact-number';
+import {
+  FIVE_HOUR_WINDOW_SECONDS,
+  SEVEN_DAY_WINDOW_SECONDS,
+  formatResetCountdownCompact,
+  getAgentRateLimitWindows,
+  getContextWindowUsageData,
+  resolveAgentRateLimitForModel,
+  type MachineRateLimits,
+  type SessionTokenUsageSummary,
+} from '@/lib/session-usage';
 import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
@@ -51,6 +67,15 @@ import {
 import type { SessionPullRequestLinksProps } from './session-pr-links';
 
 export type InfoBarItemKey = 'status' | 'goal' | 'schedule' | 'scheduleSource' | 'context';
+
+export type SessionInfoBarTelemetry = {
+  contextWindowUsage?: SessionContextWindowUsage | null;
+  rateLimits?: MachineRateLimits | null;
+  agentType: string;
+  agentConfigId?: AgentConfigId | null;
+  modelId?: string | null;
+  tokenUsage?: SessionTokenUsageSummary | null;
+};
 
 export type SessionInfoBarProps = {
   status: SessionStatusStripState | null;
@@ -117,6 +142,18 @@ export type SessionInfoBarProps = {
   syncing?: boolean;
   /** Overrides `syncing` with a specific conversation content-sync state. */
   syncStatus?: SessionSyncIndicatorVariant | null;
+  /** Ephemeral Antigravity cache keep-alive state, rendered quietly at the bar's right edge. */
+  cacheKeepalive?: { expiresAt: number; lastPingAt?: number; pingCount?: number } | null;
+  /** Optional per-session toggle for Antigravity cache keep-alive. */
+  cacheKeepaliveControl?: {
+    enabled: boolean;
+    onToggle: (enabled: boolean) => void;
+    isTurnActive?: boolean;
+    lastTurnEndedAt?: number | null;
+    machineOffline?: boolean;
+  } | null;
+  /** Compact geek-mode telemetry strip (Ctx, 5h/Wek quota, In/Out/Cache tokens). */
+  telemetry?: SessionInfoBarTelemetry | null;
   historySync?: RoostHistorySyncState;
   /** Mobile native shell only: lift the bar above the session drawer's
    *  transparent z-30 left-edge swipe-back strip, which otherwise covers the
@@ -273,9 +310,86 @@ const styles = stylex.create({
     display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'center',
+    gap: themeSpace[2],
   },
   ambientSyncLabel: {
     display: { default: 'none', '@container (min-width: 560px)': 'inline' },
+  },
+  keepaliveBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    color: themeColors.mutedForeground,
+    fontSize: '0.75rem',
+    lineHeight: 1,
+    whiteSpace: 'nowrap',
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  keepaliveGlyph: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: {
+      default: 'oklch(64.6% 0.222 41.116)',
+      [DARK]: 'oklch(75% 0.183 55.934)',
+    },
+  },
+  keepaliveGlyphMuted: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: themeColors.mutedForeground,
+  },
+  keepalivePopover: {
+    width: 'calc(var(--spacing) * 64)',
+    padding: themeSpace[3],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  keepalivePopoverRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+  },
+  keepalivePopoverTitle: {
+    fontSize: '0.8125rem',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  keepalivePopoverHint: {
+    fontSize: '0.75rem',
+    lineHeight: 1.4,
+    color: themeColors.mutedForeground,
+  },
+  telemetryStrip: {
+    display: 'flex',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    overflowX: 'auto',
+    scrollbarWidth: 'none',
+    whiteSpace: 'nowrap',
+    columnGap: themeSpace[2],
+    paddingInline: themeSpace[2],
+    paddingTop: themeSpace[1],
+    fontSize: '0.6875rem',
+    lineHeight: 1.35,
+    fontVariantNumeric: 'tabular-nums',
+    color: themeColors.mutedForeground,
+  },
+  telemetrySep: {
+    opacity: 0.4,
+    userSelect: 'none',
   },
 });
 
@@ -312,6 +426,9 @@ export function SessionInfoBar({
   diffStat,
   syncing = false,
   syncStatus,
+  cacheKeepalive,
+  cacheKeepaliveControl,
+  telemetry,
   historySync,
   protectFromEdgeBackZone = false,
   initialStage,
@@ -396,6 +513,121 @@ export function SessionInfoBar({
   // The bar owns the gap above the composer (the session composer skips its own
   // spacer): 8px under the pill, none under a queue sheet (it sits on the
   // composer), and the plain 4px when there is nothing to show.
+  const [keepaliveNowMs, setKeepaliveNowMs] = useState(() => Date.now());
+  const hasTelemetryTiming = Boolean(cacheKeepalive || telemetry?.rateLimits);
+  useEffect(() => {
+    if (!hasTelemetryTiming) return;
+    setKeepaliveNowMs(Date.now());
+    const id = setInterval(() => setKeepaliveNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, [hasTelemetryTiming, cacheKeepalive?.expiresAt, cacheKeepalive?.lastPingAt]);
+
+  const keepaliveRemainingMinutes =
+    cacheKeepalive && cacheKeepalive.expiresAt > keepaliveNowMs
+      ? Math.max(1, Math.ceil((cacheKeepalive.expiresAt - keepaliveNowMs) / 60_000))
+      : null;
+  const keepaliveExpiryClock =
+    cacheKeepalive && cacheKeepalive.expiresAt > keepaliveNowMs
+      ? `~${new Intl.DateTimeFormat('en-GB', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(cacheKeepalive.expiresAt)}`
+      : null;
+  const keepalivePingCount = cacheKeepalive?.pingCount ?? 0;
+  const keepaliveIsTurnActive = Boolean(cacheKeepaliveControl?.isTurnActive);
+  const keepaliveMachineOffline = Boolean(cacheKeepaliveControl?.machineOffline);
+  const keepaliveLastTurnEndedAt = cacheKeepaliveControl?.lastTurnEndedAt ?? null;
+  const keepaliveExpiredByAge =
+    keepaliveLastTurnEndedAt !== null && keepaliveNowMs - keepaliveLastTurnEndedAt >= 30 * 60_000;
+  const keepaliveStateKind: 'active' | 'off' | 'turn-active' | 'offline' | 'expired' | 'standby' =
+    keepaliveRemainingMinutes !== null
+      ? 'active'
+      : cacheKeepaliveControl?.enabled === false
+        ? 'off'
+        : keepaliveIsTurnActive
+          ? 'turn-active'
+          : keepaliveMachineOffline
+            ? 'offline'
+            : keepaliveExpiredByAge
+              ? 'expired'
+              : 'standby';
+  const showKeepaliveIndicator =
+    keepaliveRemainingMinutes !== null || Boolean(cacheKeepaliveControl);
+
+  const contextData = telemetry ? getContextWindowUsageData(telemetry.contextWindowUsage) : null;
+  const rateLimit = telemetry
+    ? resolveAgentRateLimitForModel({
+        rateLimits: telemetry.rateLimits,
+        agentType: telemetry.agentType,
+        agentConfigId: telemetry.agentConfigId,
+        modelId: telemetry.modelId,
+      })
+    : null;
+  const allRateLimitWindows = rateLimit
+    ? getAgentRateLimitWindows(rateLimit.limits).sort(
+        (left, right) => (left.windowDurationSeconds ?? 0) - (right.windowDurationSeconds ?? 0)
+      )
+    : [];
+  const nowSec = keepaliveNowMs / 1000;
+  const activeRateLimitWindows = allRateLimitWindows.filter(
+    (window) =>
+      window.usedPercent > 0 ||
+      (window.resetsAtEpochSeconds != null && window.resetsAtEpochSeconds > nowSec)
+  );
+  const rateLimitWindows =
+    activeRateLimitWindows.length > 0 ? activeRateLimitWindows : allRateLimitWindows;
+  const tokenUsage = telemetry?.tokenUsage ?? null;
+
+  const telemetrySegments: string[] = [];
+  if (contextData) {
+    const usedCompact = formatCompactNumber(contextData.usedTokens, 'en').toLowerCase();
+    const totalCompact = formatCompactNumber(contextData.contextWindow, 'en').toLowerCase();
+    telemetrySegments.push(
+      `Ctx ${Math.round(contextData.usedPercentage)}% ${usedCompact}/${totalCompact}`
+    );
+  }
+  for (const window of rateLimitWindows) {
+    const label =
+      window.windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS
+        ? '5h'
+        : window.windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS
+          ? 'Wek'
+          : (window.label ?? 'Limit');
+    const countdown = formatResetCountdownCompact(window.resetsAtEpochSeconds, keepaliveNowMs);
+    telemetrySegments.push(
+      `${label} ${Math.round(window.usedPercent)}%${countdown ? ` (${countdown})` : ''}`
+    );
+  }
+  if (tokenUsage) {
+    const inCompact = formatCompactNumber(tokenUsage.totalInputTokens, 'en').toLowerCase();
+    const outCompact = formatCompactNumber(tokenUsage.totalOutputTokens, 'en').toLowerCase();
+    const speedPart =
+      tokenUsage.latestOutputTokensPerSec !== null
+        ? ` (${
+            tokenUsage.latestOutputTokensPerSec >= 100
+              ? Math.round(tokenUsage.latestOutputTokensPerSec)
+              : tokenUsage.latestOutputTokensPerSec.toFixed(1)
+          } tok/s)`
+        : '';
+    telemetrySegments.push(`In ${inCompact} · Out ${outCompact}${speedPart}`);
+    if (tokenUsage.latestCacheHitPercent !== null) {
+      const cachedCompact = formatCompactNumber(
+        tokenUsage.latestCacheReadTokens,
+        'en'
+      ).toLowerCase();
+      const avgPart =
+        tokenUsage.avgCacheHitPercent !== null ? ` · avg ${tokenUsage.avgCacheHitPercent}%` : '';
+      telemetrySegments.push(
+        `Cache ${tokenUsage.latestCacheHitPercent}% (${cachedCompact})${avgPart}`
+      );
+    }
+  }
+  if (keepaliveExpiryClock) {
+    telemetrySegments.push(keepaliveExpiryClock);
+  }
+  const hasTelemetryStrip = telemetrySegments.length > 0;
+
   const ambientSync = syncStatus !== undefined ? syncStatus : syncing ? 'syncing' : null;
   const hasMachine = !!machine?.name.trim();
   const hasSurfaceContent = !!(
@@ -406,9 +638,10 @@ export function SessionInfoBar({
     onOpenIosSimulator ||
     onOpenAndroidEmulator ||
     ambientSync ||
+    showKeepaliveIndicator ||
     privateAccessStatus
   );
-  if (!hasSurfaceContent && !hasMachine) {
+  if (!hasSurfaceContent && !hasMachine && !hasTelemetryStrip) {
     return queue || hasRoostHistorySyncNotice(historySync) ? (
       <div {...stylex.props(styles.bar)}>
         <ConversationColumn>
@@ -418,6 +651,29 @@ export function SessionInfoBar({
       </div>
     ) : (
       <div aria-hidden="true" {...stylex.props(styles.barSpacer)} />
+    );
+  }
+
+  const telemetryNode = hasTelemetryStrip ? (
+    <div {...stylex.props(styles.telemetryStrip)}>
+      {telemetrySegments.map((segment, index) => (
+        <span key={segment}>
+          {index > 0 ? (
+            <span aria-hidden="true" {...stylex.props(styles.telemetrySep)}>
+              {' │ '}
+            </span>
+          ) : null}
+          <span>{segment}</span>
+        </span>
+      ))}
+    </div>
+  ) : null;
+
+  if (!hasSurfaceContent && !hasMachine) {
+    return (
+      <div {...stylex.props(styles.bar, protectFromEdgeBackZone && styles.barEdgeGuard)}>
+        <ConversationColumn>{telemetryNode}</ConversationColumn>
+      </div>
     );
   }
 
@@ -629,15 +885,135 @@ export function SessionInfoBar({
               sync-only mode nothing else consumes the row's free space, so
               ml-auto keeps the spinner pinned right; with a stage present
               its flex-1 has already eaten the space (no-op). */}
-          {ambientSync ? (
+          {ambientSync || showKeepaliveIndicator ? (
             <span {...stylex.props(styles.ambientSync)}>
-              <SessionSyncingIndicator
-                variant={ambientSync}
-                labelClassName={stylex.props(styles.ambientSyncLabel).className}
-              />
+              {showKeepaliveIndicator ? (
+                cacheKeepaliveControl ? (
+                  <Popover.Root>
+                    <Popover.Trigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label={t('sessions.keepalive.title', 'Cache keep-alive')}
+                          {...stylex.props(styles.keepaliveBadge)}
+                        >
+                          <Flame
+                            aria-hidden="true"
+                            {...stylex.props(
+                              keepaliveRemainingMinutes !== null
+                                ? styles.keepaliveGlyph
+                                : styles.keepaliveGlyphMuted
+                            )}
+                          />
+                          <span>
+                            {keepaliveStateKind === 'active'
+                              ? t('sessions.keepalive.chip', 'Warm {{count}}× · {{minutes}}m', {
+                                  count: keepalivePingCount,
+                                  minutes: keepaliveRemainingMinutes,
+                                })
+                              : keepaliveStateKind === 'off'
+                                ? t('sessions.keepalive.chipOff', 'Warm off')
+                                : keepaliveStateKind === 'turn-active'
+                                  ? t('sessions.keepalive.chipTurnActive', 'Warm on idle')
+                                  : keepaliveStateKind === 'offline'
+                                    ? t('sessions.keepalive.chipOffline', 'Warm offline')
+                                    : keepaliveStateKind === 'expired'
+                                      ? t('sessions.keepalive.chipExpired', 'Warm ended')
+                                      : t('sessions.keepalive.chipStandby', 'Warm standby')}
+                          </span>
+                        </button>
+                      }
+                    />
+                    <Popover.Content side="top" align="end" sideOffset={8}>
+                      <div {...stylex.props(styles.keepalivePopover)}>
+                        <div {...stylex.props(styles.keepalivePopoverRow)}>
+                          <span {...stylex.props(styles.keepalivePopoverTitle)}>
+                            {t('sessions.keepalive.title', 'Cache keep-alive')}
+                          </span>
+                          <Switch
+                            checked={cacheKeepaliveControl.enabled}
+                            onCheckedChange={cacheKeepaliveControl.onToggle}
+                            aria-label={t('sessions.keepalive.title', 'Cache keep-alive')}
+                          />
+                        </div>
+                        <p {...stylex.props(styles.keepalivePopoverHint)}>
+                          {keepaliveStateKind === 'active'
+                            ? t(
+                                'sessions.keepalive.popoverActive',
+                                'Active: pinging every 2m30s ({{count}} sent, {{minutes}}m left, max 30m).',
+                                {
+                                  count: keepalivePingCount,
+                                  minutes: keepaliveRemainingMinutes,
+                                }
+                              )
+                            : keepaliveStateKind === 'off'
+                              ? t(
+                                  'sessions.keepalive.popoverOff',
+                                  'Paused for this session. Turn on to keep Antigravity cache warm while idle.'
+                                )
+                              : keepaliveStateKind === 'turn-active'
+                                ? t(
+                                    'sessions.keepalive.popoverTurnActive',
+                                    'Enabled. Waiting for the current turn to finish before starting 30m keep-alive.'
+                                  )
+                                : keepaliveStateKind === 'offline'
+                                  ? t(
+                                      'sessions.keepalive.popoverOffline',
+                                      'Enabled, but the machine is offline. Keep-alive will resume on the next turn.'
+                                    )
+                                  : keepaliveStateKind === 'expired'
+                                    ? t(
+                                        'sessions.keepalive.popoverExpired',
+                                        'Enabled, but idle for over 30m so keep-alive stopped. Send a message to restart.'
+                                      )
+                                    : t(
+                                        'sessions.keepalive.popoverStandby',
+                                        'Enabled, but no live agy process is running yet. Send a message to start 30m keep-alive.'
+                                      )}
+                        </p>
+                      </div>
+                    </Popover.Content>
+                  </Popover.Root>
+                ) : keepaliveRemainingMinutes !== null ? (
+                  <Tooltip.Provider delay={300}>
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        render={
+                          <span {...stylex.props(styles.keepaliveBadge)}>
+                            <Flame aria-hidden="true" {...stylex.props(styles.keepaliveGlyph)} />
+                            <span {...stylex.props(styles.ambientSyncLabel)}>
+                              {t('sessions.keepalive.chip', 'Warm {{count}}× · {{minutes}}m', {
+                                count: keepalivePingCount,
+                                minutes: keepaliveRemainingMinutes,
+                              })}
+                            </span>
+                          </span>
+                        }
+                      />
+                      <Tooltip.Content side="top">
+                        {t(
+                          'sessions.keepalive.tooltip',
+                          'Keeping Antigravity cache warm every 2m30s ({{count}} sent, {{minutes}}m left)',
+                          {
+                            count: keepalivePingCount,
+                            minutes: keepaliveRemainingMinutes,
+                          }
+                        )}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  </Tooltip.Provider>
+                ) : null
+              ) : null}
+              {ambientSync ? (
+                <SessionSyncingIndicator
+                  variant={ambientSync}
+                  labelClassName={stylex.props(styles.ambientSyncLabel).className}
+                />
+              ) : null}
             </span>
           ) : null}
         </div>
+        {telemetryNode}
       </ConversationColumn>
     </div>
   );

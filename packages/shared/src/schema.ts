@@ -704,6 +704,10 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   isArchived?: boolean;
   /** User-owned tree execution barrier; inherited through containment and logical-parent links. */
   collaborationStopped?: boolean;
+  /** Whether Antigravity ACP idle cache keep-alive is enabled for this session (default true). */
+  cacheKeepaliveEnabled?: boolean;
+  /** Cumulative token usage from silent keep-alive pings (counted in totals without polluting history). */
+  keepaliveTokenUsage?: import('./session-data').SessionTurnTokenUsage;
   /** Turns and queued items from a bundle import that never run in `workspaceId`. */
   importFence?: SessionImportFence;
   /** Shared tab visibility only; closing never changes the session lifecycle. */

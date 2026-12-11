@@ -113,6 +113,15 @@ export const createCliPresenceRuntimeLegacy = async (
       lastOutputAt?: number;
     }) => owner.replica.setSessionPresence(args, getServerNow()),
     clearSessionPresence: (sessionId: SessionId) => owner.replica.clearSessionPresence(sessionId),
+    setSessionKeepalivePresence: (args: {
+      sessionId: SessionId;
+      machineId: MachineId | undefined;
+      expiresAt: number;
+      lastPingAt?: number;
+      pingCount?: number;
+    }) => owner.replica.setSessionKeepalivePresence(args, getServerNow()),
+    clearSessionKeepalivePresence: (sessionId: SessionId) =>
+      owner.replica.clearSessionKeepalivePresence(sessionId),
   };
 };
 export type CliPresenceRuntimeLegacy = Awaited<ReturnType<typeof createCliPresenceRuntimeLegacy>>;

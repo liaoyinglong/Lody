@@ -4422,6 +4422,26 @@ export class LoroDocumentManager {
     this.presenceRuntime?.clearSessionPresence(sessionId);
   }
 
+  publishSessionKeepalivePresence(
+    sessionId: SessionId,
+    machineId: MachineId,
+    expiresAt: number,
+    lastPingAt?: number,
+    pingCount?: number
+  ): void {
+    this.presenceRuntime?.setSessionKeepalivePresence({
+      sessionId,
+      machineId,
+      expiresAt,
+      ...(lastPingAt !== undefined ? { lastPingAt } : {}),
+      ...(pingCount !== undefined ? { pingCount } : {}),
+    });
+  }
+
+  clearSessionKeepalivePresence(sessionId: SessionId): void {
+    this.presenceRuntime?.clearSessionKeepalivePresence(sessionId);
+  }
+
   async hasAgentConfig(
     cliType: AgentConfigCliType,
     agentType: string,

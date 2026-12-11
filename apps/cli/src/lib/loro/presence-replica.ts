@@ -4,12 +4,14 @@ import {
   MinimalLodyPresenceStateSchema,
   encodeSessionPresenceOutputAgeSec,
   getLodyMachinePresenceKey,
+  getLodySessionKeepalivePresenceKey,
   getLodySessionPresenceKey,
   parseLodyPresenceStates,
   type LodyMachinePresenceResources,
   type LodyPresenceInstanceId,
   type LodyPresenceState,
   type LodyPresenceStateMap,
+  type LodySessionKeepalivePresenceState,
   type LodySessionPresenceState,
   type MachineId,
   type SessionId,
@@ -22,6 +24,7 @@ export class PresenceReplica {
   private readonly local = new EphemeralStore(LODY_PRESENCE_TTL_MS);
   private readonly listeners = new Set<() => void>();
   private readonly sessions = new Map<SessionId, { key: string; lastOutputAt?: number }>();
+  private readonly keepalives = new Map<SessionId, { key: string; expiresAt: number }>();
   private machineId: MachineId | undefined;
   private machineKey: string | undefined;
   private closed = false;
@@ -124,6 +127,52 @@ export class PresenceReplica {
     this.sessions.delete(sessionId);
     this.remove(entry.key);
   }
+  setSessionKeepalivePresence(
+    args: {
+      sessionId: SessionId;
+      machineId: MachineId | undefined;
+      expiresAt: number;
+      lastPingAt?: number;
+      pingCount?: number;
+    },
+    now: number
+  ): void {
+    if (this.closed) return;
+    if (!Number.isFinite(args.expiresAt) || args.expiresAt <= now) {
+      return this.clearSessionKeepalivePresence(args.sessionId);
+    }
+    const machineId = args.machineId ?? this.machineId;
+    if (!machineId) return;
+    const lastPingAt =
+      typeof args.lastPingAt === 'number' && Number.isFinite(args.lastPingAt)
+        ? args.lastPingAt
+        : undefined;
+    const pingCount =
+      typeof args.pingCount === 'number' && Number.isInteger(args.pingCount) && args.pingCount >= 0
+        ? args.pingCount
+        : undefined;
+    const state: LodySessionKeepalivePresenceState = {
+      kind: 'session-keepalive',
+      sessionId: args.sessionId,
+      machineId,
+      instanceId: this.instanceId,
+      expiresAt: args.expiresAt,
+      ...(lastPingAt !== undefined ? { lastPingAt } : {}),
+      ...(pingCount !== undefined ? { pingCount } : {}),
+      updatedAt: now,
+    };
+    if (this.options.minimal && !MinimalLodyPresenceStateSchema.safeParse(state).success) return;
+    const key = getLodySessionKeepalivePresenceKey(args.sessionId, this.instanceId);
+    this.keepalives.set(args.sessionId, { key, expiresAt: args.expiresAt });
+    this.write(key, state);
+  }
+  clearSessionKeepalivePresence(sessionId: SessionId): void {
+    if (this.closed) return;
+    const entry = this.keepalives.get(sessionId);
+    if (!entry) return;
+    this.keepalives.delete(sessionId);
+    this.remove(entry.key);
+  }
   republish(now: number): void {
     this.heartbeat(now);
     for (const { key, lastOutputAt } of this.sessions.values()) {
@@ -135,6 +184,19 @@ export class PresenceReplica {
         ...(lastOutputAt !== undefined
           ? { o: encodeSessionPresenceOutputAgeSec(now, lastOutputAt) }
           : {}),
+      });
+    }
+    for (const [sessionId, entry] of [...this.keepalives]) {
+      if (entry.expiresAt <= now) {
+        this.keepalives.delete(sessionId);
+        this.remove(entry.key);
+        continue;
+      }
+      const state = this.local.get(entry.key) as LodySessionKeepalivePresenceState | undefined;
+      if (!state) continue;
+      this.write(entry.key, {
+        ...state,
+        updatedAt: now,
       });
     }
   }
@@ -167,6 +229,10 @@ export class PresenceReplica {
     for (const [sessionId, entry] of [...this.sessions]) {
       this.remove(entry.key);
       this.sessions.delete(sessionId);
+    }
+    for (const [sessionId, entry] of [...this.keepalives]) {
+      this.remove(entry.key);
+      this.keepalives.delete(sessionId);
     }
   }
   clear(): void {

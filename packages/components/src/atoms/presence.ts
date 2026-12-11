@@ -3,6 +3,7 @@ import { atomFamily } from 'jotai/utils';
 import {
   collectMachinePresenceResourcesFromPresence,
   collectOnlineMachineIdsFromPresence,
+  findFreshSessionKeepalivePresenceState,
   findFreshSessionPresenceState,
   getServerNow,
   isFreshLodyPresenceState,
@@ -59,6 +60,17 @@ export const sessionLivePresenceAtomFamily = atomFamily((sessionId: SessionId) =
 
 export const sessionLiveStatusAtomFamily = atomFamily((sessionId: SessionId) =>
   atom((get) => get(sessionLivePresenceAtomFamily(sessionId))?.status ?? null)
+);
+
+export const sessionKeepalivePresenceAtomFamily = atomFamily((sessionId: SessionId) =>
+  atom(
+    (get) =>
+      findFreshSessionKeepalivePresenceState(
+        get(lodyPresenceStatesAtom),
+        sessionId,
+        get(lodyPresenceNowMsAtom)
+      ) ?? null
+  )
 );
 
 const statusMapsEqual = (

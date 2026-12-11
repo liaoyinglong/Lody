@@ -10,7 +10,9 @@ import {
   type MachineViewMeta,
   type SessionContextWindowUsage,
 } from '@lody/shared';
+import { readSessionTurnTokenUsage } from '@lody/shared/session-data';
 import { clamp } from './clamp';
+import { resolveSessionHistoryDurationMs } from './session-history-duration';
 import type { TFunction } from 'i18next';
 
 export const FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
@@ -239,4 +241,114 @@ export function resolveAgentRateLimitForModel({
   // Once a model is selected, avoid showing a model-specific tier that did not
   // match it (for example, Spark quota beside a standard Codex model).
   return normalizedModelId ? null : (entries[0] ?? null);
+}
+
+export type SessionTokenUsageSummary = {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheReadTokens: number;
+  latestCacheReadTokens: number;
+  latestCacheHitPercent: number | null;
+  avgCacheHitPercent: number | null;
+  latestOutputTokensPerSec: number | null;
+};
+
+export function summarizeSessionTokenUsage(
+  rows: Iterable<{
+    role?: string;
+    tokenUsage?: unknown;
+    timestamp?: string;
+    startedAt?: number;
+    endedAt?: number;
+    permissionWaitMs?: number;
+  }>,
+  extraUsage?: unknown
+): SessionTokenUsageSummary | null {
+  let turnCount = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalPromptTokens = 0;
+  let latestCacheReadTokens = 0;
+  let latestCacheHitPercent: number | null = null;
+  let latestOutputTokensPerSec: number | null = null;
+
+  for (const row of rows) {
+    if (row.role !== 'assistant') continue;
+    const usage = readSessionTurnTokenUsage(row.tokenUsage);
+    if (!usage) continue;
+
+    turnCount += 1;
+    const turnPromptTokens =
+      usage.inputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens;
+    const turnOutputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+
+    totalInputTokens += turnPromptTokens;
+    totalOutputTokens += turnOutputTokens;
+    totalCacheReadTokens += usage.cacheReadInputTokens;
+    totalPromptTokens += turnPromptTokens;
+    latestCacheReadTokens = usage.cacheReadInputTokens;
+    latestCacheHitPercent =
+      turnPromptTokens > 0
+        ? Math.round((usage.cacheReadInputTokens / turnPromptTokens) * 100)
+        : null;
+
+    const durationMs =
+      typeof row.timestamp === 'string' && typeof row.endedAt === 'number'
+        ? resolveSessionHistoryDurationMs({
+            timestamp: row.timestamp,
+            endedAt: row.endedAt,
+            permissionWaitMs: row.permissionWaitMs,
+          })
+        : typeof row.startedAt === 'number' &&
+            typeof row.endedAt === 'number' &&
+            row.endedAt > row.startedAt
+          ? Math.max(0, row.endedAt - row.startedAt - (row.permissionWaitMs ?? 0))
+          : null;
+    if (durationMs !== null && durationMs > 0 && turnOutputTokens > 0) {
+      latestOutputTokensPerSec = turnOutputTokens / (Math.max(100, durationMs) / 1000);
+    }
+  }
+
+  const extra = readSessionTurnTokenUsage(extraUsage);
+  if (extra) {
+    const extraPromptTokens =
+      extra.inputTokens + extra.cacheReadInputTokens + extra.cacheCreationInputTokens;
+    const extraOutputTokens = extra.outputTokens + extra.reasoningOutputTokens;
+    if (extraPromptTokens > 0 || extraOutputTokens > 0) {
+      turnCount += 1;
+      totalInputTokens += extraPromptTokens;
+      totalOutputTokens += extraOutputTokens;
+      totalCacheReadTokens += extra.cacheReadInputTokens;
+      totalPromptTokens += extraPromptTokens;
+    }
+  }
+
+  if (turnCount === 0) return null;
+
+  return {
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    latestCacheReadTokens,
+    latestCacheHitPercent,
+    avgCacheHitPercent:
+      totalPromptTokens > 0 ? Math.round((totalCacheReadTokens / totalPromptTokens) * 100) : null,
+    latestOutputTokensPerSec,
+  };
+}
+
+export function formatResetCountdownCompact(
+  resetsAtEpochSeconds: number | null,
+  nowMs: number
+): string | null {
+  if (resetsAtEpochSeconds == null || !Number.isFinite(resetsAtEpochSeconds)) return null;
+  const remainingSec = Math.max(0, Math.floor(resetsAtEpochSeconds - nowMs / 1000));
+  if (remainingSec <= 0) return '0m';
+  const days = Math.floor(remainingSec / 86_400);
+  const hours = Math.floor((remainingSec % 86_400) / 3_600);
+  const minutes = Math.floor((remainingSec % 3_600) / 60);
+  if (days > 0) return `${days}d${hours}h`;
+  if (hours > 0) return `${hours}h${minutes}m`;
+  return `${Math.max(1, minutes)}m`;
 }

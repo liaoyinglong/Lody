@@ -409,6 +409,7 @@ import {
 } from '@/agent/title-generator';
 import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client';
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
+import { AntigravityKeepaliveController } from '@/agent/antigravity-keepalive';
 import {
   resolveImageGenerationPresencePhase,
   shouldRestoreRunningAfterPermission,
@@ -1040,6 +1041,7 @@ export class MessageHandler {
   private readonly historySubscriptions = new Map<string, AbortController>();
   private readonly cancelledHistorySubscriptions = new Map<string, number>();
   private sessionActivePresence!: SessionActivePresenceControllerLegacy;
+  private antigravityKeepalive!: AntigravityKeepaliveController;
   private readonly titleGenerationInFlight = new Map<SessionId, Promise<string | null>>();
   // Note: titleGenerationInFlight is self-cleaning
   // and stay as independent tracking. All other per-session state lives in this.store.
@@ -4015,6 +4017,70 @@ export class MessageHandler {
       this.machineId,
       this.logger
     );
+    this.antigravityKeepalive = new AntigravityKeepaliveController({
+      isSessionEligible: (sessionId) => {
+        const session = this.sessionManager.getSession(sessionId);
+        return Boolean(
+          session?.hasLiveAgentProcess?.() && session.agentClient?.isAntigravityServer()
+        );
+      },
+      isSessionBusy: (sessionId) => {
+        const snapshot = this.executionService.getExecutionSnapshot(sessionId);
+        return (
+          snapshot.hasActiveTurn ||
+          snapshot.hasBlockingPendingCreate ||
+          Boolean(snapshot.releaseBlocked)
+        );
+      },
+      sendKeepAlive: async (sessionId) => {
+        const session = this.sessionManager.getSession(sessionId);
+        if (!session?.hasLiveAgentProcess?.() || !session.acpSessionId || !session.agentClient) {
+          return false;
+        }
+        return await session.agentClient.sendKeepAlivePrompt(session.acpSessionId, (deltaUsage) => {
+          void (async () => {
+            try {
+              const roomId = getSessionRoomId(sessionId);
+              const existing = (await this.workspaceDocument.repo.getDocMeta(roomId))?.meta as
+                | Partial<SessionMeta>
+                | undefined;
+              const prev = existing?.keepaliveTokenUsage;
+              await this.workspaceDocument.repo.upsertDocMeta(roomId, {
+                keepaliveTokenUsage: {
+                  inputTokens: (prev?.inputTokens ?? 0) + deltaUsage.inputTokens,
+                  outputTokens: (prev?.outputTokens ?? 0) + deltaUsage.outputTokens,
+                  cacheReadInputTokens:
+                    (prev?.cacheReadInputTokens ?? 0) + deltaUsage.cacheReadInputTokens,
+                  cacheCreationInputTokens:
+                    (prev?.cacheCreationInputTokens ?? 0) + deltaUsage.cacheCreationInputTokens,
+                  reasoningOutputTokens:
+                    (prev?.reasoningOutputTokens ?? 0) + deltaUsage.reasoningOutputTokens,
+                },
+              });
+            } catch (error) {
+              this.logger.debug(
+                `[${sessionId}] Failed to record keep-alive token usage: ${formatErrorMessage(error)}`
+              );
+            }
+          })();
+        });
+      },
+      cancelKeepAlive: async (sessionId) => {
+        await this.sessionManager.getSession(sessionId)?.agentClient?.cancelKeepAlive();
+      },
+      publishPresence: (sessionId, expiresAt, lastPingAt, pingCount) => {
+        this.workspaceDocument.publishSessionKeepalivePresence(
+          sessionId,
+          this.machineId,
+          expiresAt,
+          lastPingAt,
+          pingCount
+        );
+      },
+      clearPresence: (sessionId) => {
+        this.workspaceDocument.clearSessionKeepalivePresence(sessionId);
+      },
+    });
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
     this.hasSessionTerminals = config.hasSessionTerminals;
@@ -4198,6 +4264,8 @@ export class MessageHandler {
       holdSessionActivePresence: (sessionId, phase) =>
         this.sessionActivePresence.native.hold(sessionId, phase),
       clearSessionActivePresence: (sessionId) => this.clearSessionActivePresence(sessionId),
+      onTurnStarted: (sessionId) => this.antigravityKeepalive.onTurnStarted(sessionId),
+      onTurnReleased: (sessionId) => this.antigravityKeepalive.onTurnCompleted(sessionId),
       setSessionActivePresencePhase: (sessionId, phase, detail) =>
         this.setSessionActivePresencePhase(sessionId, phase, detail),
       beginACPReplaySuppression: (sessionId) => this.beginACPReplaySuppression(sessionId),
@@ -5460,6 +5528,7 @@ export class MessageHandler {
     // Session termination can race with exit/error; always flush ACP updates first.
     // Skip if session was already cleaned by GC to avoid re-creating transient state.
     this.sessionManager.on('terminated', (event) => {
+      this.antigravityKeepalive.onSessionEnded(event.sessionId);
       this.executionService.forgetReleasedTurn(event.sessionId);
       this.codeCollabV2Service.releaseWorkspaceWatchForOwner(event.sessionId);
       void (async () => {
@@ -5637,6 +5706,17 @@ export class MessageHandler {
           });
         },
         { kinds: ['doc-metadata'], metadataFields: ['collaborationStopped'] }
+      ),
+      repo.watch(
+        (event) => {
+          if (event.kind !== 'doc-metadata') return;
+          const sessionId = getSessionIdFromRoomId(event.docId);
+          if (!sessionId) return;
+          const { cacheKeepaliveEnabled } = event.patch as Partial<SessionMeta>;
+          if (typeof cacheKeepaliveEnabled !== 'boolean') return;
+          this.antigravityKeepalive.onSessionEnabledChanged(sessionId, cacheKeepaliveEnabled);
+        },
+        { kinds: ['doc-metadata'], metadataFields: ['cacheKeepaliveEnabled'] }
       ),
       repo.watch(
         (event) => {
@@ -14740,6 +14820,7 @@ export class MessageHandler {
     this.logger.debug('Cleaning up message handler resources');
     this.cleanedUp = true;
     this.liveActivitySyncCoordinator.dispose();
+    this.antigravityKeepalive.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
     if (this.machineRpcServerRetryTimer) {

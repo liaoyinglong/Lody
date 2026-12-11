@@ -627,6 +627,9 @@ export class AgentClient {
   private authenticationRequired = false;
   private readonly steerApplicationWaiters = new Map<string, SteerApplicationWaiter>();
   private activePromptCompletion: ActivePromptCompletion | null = null;
+  private keepAliveInFlight = false;
+  private keepAliveAbortController: AbortController | null = null;
+  private keepAlivePromise: Promise<void> | null = null;
   private readonly pendingPrompts = new Set<Promise<unknown>>();
   private sessionWorkdir: string | null = null;
   /** Session config options returned by the agent; the source of model/mode choices and names. */
@@ -1003,6 +1006,10 @@ export class AgentClient {
       readonly _meta?: Record<string, unknown> | null;
     };
     if (shouldDropV1DevinSubagentInternalUpdate(rawUpdate, this.devinSubagentTaskIds)) {
+      return;
+    }
+
+    if (this.keepAliveInFlight) {
       return;
     }
 
@@ -3040,7 +3047,7 @@ export class AgentClient {
     return this.transport.kind === 'v2' || this.lodyCapabilities.sessionActivity?.version === 1;
   }
 
-  private isAntigravityServer(): boolean {
+  isAntigravityServer(): boolean {
     const agentInfo = this.transport.kind === 'disconnected' ? undefined : this.transport.agentInfo;
     return isAntigravityServer({
       agentConfig: this.options.agentConfig,
@@ -3124,6 +3131,7 @@ export class AgentClient {
 
     try {
       this.ensureSessionMatch(sessionId);
+      await this.cancelKeepAlive();
       const transport = this.transport;
       if (transport.kind === 'disconnected') {
         span.end({ outcome: 'undefined-promise' });
@@ -3294,6 +3302,150 @@ export class AgentClient {
       throw error;
     } finally {
       this.codexRetryTracker.completeActive();
+    }
+  }
+
+  async cancelKeepAlive(): Promise<void> {
+    const controller = this.keepAliveAbortController;
+    const inflight = this.keepAlivePromise;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+    if (inflight) {
+      await inflight.catch(() => {});
+    }
+  }
+
+  /**
+   * Send a silent keep-alive prompt on an idle Antigravity ACP session to keep
+   * provider-side prompt cache warm without polluting session history.
+   */
+  async sendKeepAlivePrompt(
+    sessionId: ACPSessionId,
+    onDeltaUsage?: (usage: import('@lody/shared/session-data').SessionTurnTokenUsage) => void
+  ): Promise<boolean> {
+    if (
+      !this.isAntigravityServer() ||
+      !this.isCreated() ||
+      this.acpSessionId !== sessionId ||
+      this.transport.kind === 'disconnected' ||
+      this.activePromptCompletion !== null ||
+      this.keepAliveInFlight
+    ) {
+      return false;
+    }
+
+    const transport = this.transport;
+    const abortController = new AbortController();
+    this.keepAliveInFlight = true;
+    this.keepAliveAbortController = abortController;
+    const antigravityModel = this.currentModel?.modelId;
+    const usageAccountingId = antigravityModel
+      ? `${sessionId}:keepalive:${randomUUID()}`
+      : undefined;
+
+    const recordKeepAliveUsage = (result: acp.PromptResponse | undefined) => {
+      if (!result || !antigravityModel) return;
+      const usageUpdate = readAntigravityPromptUsage(
+        result,
+        sessionId,
+        antigravityModel,
+        this.latestContextObservation?.size
+      );
+      if (!usageUpdate) return;
+      this.options.onUsageUpdate?.(usageUpdate, usageAccountingId);
+      const modelUsage = usageUpdate.delta?.usage ?? usageUpdate.usage;
+      if (modelUsage && onDeltaUsage) {
+        onDeltaUsage({
+          inputTokens: modelUsage.inputTokens ?? 0,
+          outputTokens: modelUsage.outputTokens ?? 0,
+          cacheReadInputTokens: modelUsage.cacheReadInputTokens ?? 0,
+          cacheCreationInputTokens: modelUsage.cacheCreationInputTokens ?? 0,
+          reasoningOutputTokens: modelUsage.reasoningOutputTokens ?? 0,
+        });
+      }
+    };
+
+    const run = async (): Promise<boolean> => {
+      try {
+        if (transport.kind === 'v2') {
+          const wireSessionId = asAgentWireSessionId(sessionId);
+          const onAbort = () => {
+            void this.cancel(sessionId).catch(() => {});
+          };
+          abortController.signal.addEventListener('abort', onAbort, { once: true });
+          try {
+            const idleSnapshot = await this.sessionRuntime.runForegroundTurn({
+              scope: rootSessionScope(wireSessionId),
+              signal: abortController.signal,
+              submit: (signal) =>
+                transport.ports.submitPrompt({
+                  sessionId: wireSessionId,
+                  content: [{ type: 'text', text: 'Reply with only "ok".' }],
+                  idempotencyKey: randomUUID(),
+                  deliveryIntent: 'prompt',
+                  signal,
+                }),
+            });
+            const ok = !abortController.signal.aborted;
+            if (ok && idleSnapshot.stopReason !== 'error') {
+              recordKeepAliveUsage({
+                stopReason: (idleSnapshot.stopReason ?? 'end_turn') as acp.StopReason,
+              });
+            }
+            return ok;
+          } finally {
+            abortController.signal.removeEventListener('abort', onAbort);
+          }
+        }
+
+        const rawPromptPromise = transport.connection.prompt({
+          sessionId,
+          prompt: [{ type: 'text', text: 'Reply with only "ok".' }],
+        });
+        if (!rawPromptPromise) return false;
+        const trackedPromptPromise = this.sessionRuntime.runRawExecution(
+          () => rawPromptPromise,
+          'session/prompt'
+        );
+        this.trackPendingExecution(trackedPromptPromise);
+        const result = await raceWithAbortSignal(
+          trackedPromptPromise,
+          abortController.signal,
+          () => {
+            void this.cancel(sessionId).catch(() => {});
+            return Promise.reject(new Error('Keep-alive prompt aborted'));
+          }
+        );
+        if (abortController.signal.aborted) return false;
+        recordKeepAliveUsage(result);
+        return true;
+      } catch (error) {
+        if (!abortController.signal.aborted) {
+          this.logger.debug(
+            `[${this.options.sessionId}] Antigravity keep-alive prompt failed: ${formatErrorMessage(error)}`
+          );
+        }
+        return false;
+      } finally {
+        if (this.keepAliveAbortController === abortController) {
+          this.keepAliveAbortController = null;
+        }
+        this.keepAliveInFlight = false;
+      }
+    };
+
+    const promise = run();
+    this.keepAlivePromise = promise.then(
+      () => undefined,
+      () => undefined
+    );
+    try {
+      return await promise;
+    } finally {
+      if (this.keepAliveAbortController === null) {
+        this.keepAlivePromise = null;
+      }
     }
   }
 

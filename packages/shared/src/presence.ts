@@ -86,11 +86,23 @@ export type LodyDesktopForegroundPresenceState = {
   updatedAt: number;
 };
 
+export type LodySessionKeepalivePresenceState = {
+  kind: 'session-keepalive';
+  sessionId: SessionId;
+  machineId: MachineId;
+  instanceId: LodyPresenceInstanceId;
+  expiresAt: number;
+  lastPingAt?: number;
+  pingCount?: number;
+  updatedAt: number;
+};
+
 export type LodyPresenceState =
   | LodyMachinePresenceState
   | LodySessionPresenceState
   | LodySessionViewingPresenceState
-  | LodyDesktopForegroundPresenceState;
+  | LodyDesktopForegroundPresenceState
+  | LodySessionKeepalivePresenceState;
 export type LodyPresenceStateMap = Record<string, LodyPresenceState>;
 
 // Loro values (docs and the ephemeral store) cannot represent `undefined`:
@@ -211,6 +223,23 @@ const PresenceDesktopForegroundStateSchema = z.object({
   updatedAt: z.number().finite(),
 });
 
+const PresenceSessionKeepaliveStateSchema = z.object({
+  kind: z.literal('session-keepalive'),
+  sessionId: z
+    .string()
+    .min(1)
+    .transform((value) => value as SessionId),
+  machineId: z
+    .string()
+    .min(1)
+    .transform((value) => value as MachineId),
+  instanceId: PresenceInstanceIdSchema,
+  expiresAt: z.number().finite(),
+  lastPingAt: z.number().finite().optional(),
+  pingCount: z.number().int().nonnegative().optional(),
+  updatedAt: z.number().finite(),
+});
+
 const sanitizePresenceInput = (value: unknown): unknown => {
   const cleaned = omitNullValues(value);
   if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
@@ -225,6 +254,7 @@ export const LodyPresenceStateSchema = z.preprocess(
     PresenceSessionStateSchema,
     PresenceSessionViewingStateSchema,
     PresenceDesktopForegroundStateSchema,
+    PresenceSessionKeepaliveStateSchema,
   ])
 );
 
@@ -313,6 +343,16 @@ export const MinimalLodyPresenceStateSchema = z.preprocess(
       instanceId: MinimalInstanceIdSchema,
       updatedAt: z.number().finite(),
     }),
+    z.object({
+      kind: z.literal('session-keepalive'),
+      sessionId: MinimalSessionIdSchema,
+      machineId: MinimalMachineIdSchema,
+      instanceId: MinimalInstanceIdSchema,
+      expiresAt: z.number().finite(),
+      lastPingAt: z.number().finite().optional(),
+      pingCount: z.number().int().nonnegative().optional(),
+      updatedAt: z.number().finite(),
+    }),
   ])
 );
 
@@ -335,6 +375,11 @@ export const getLodyDesktopForegroundPresenceKey = (
   userId: string,
   instanceId: LodyPresenceInstanceId
 ): string => `desktop:${encodeURIComponent(userId)}:${encodeURIComponent(instanceId)}`;
+
+export const getLodySessionKeepalivePresenceKey = (
+  sessionId: SessionId,
+  instanceId: LodyPresenceInstanceId
+): string => `keepalive:${encodeURIComponent(sessionId)}:${encodeURIComponent(instanceId)}`;
 
 export const toLodyPresenceStreamUrl = (durableStreamUrl: string): string => {
   const url = new URL(durableStreamUrl);
@@ -391,6 +436,24 @@ export const findFreshSessionPresenceState = (
   for (const state of Object.values(states)) {
     if (state.kind !== 'session' || state.sessionId !== sessionId) continue;
     if (!isFreshLodyPresenceState(state, nowMs, ttlMs)) continue;
+    if (!latest || state.updatedAt > latest.updatedAt) {
+      latest = state;
+    }
+  }
+  return latest;
+};
+
+export const findFreshSessionKeepalivePresenceState = (
+  states: LodyPresenceStateMap,
+  sessionId: SessionId,
+  nowMs: number,
+  ttlMs: number = LODY_PRESENCE_TTL_MS
+): LodySessionKeepalivePresenceState | undefined => {
+  let latest: LodySessionKeepalivePresenceState | undefined;
+  for (const state of Object.values(states)) {
+    if (state.kind !== 'session-keepalive' || state.sessionId !== sessionId) continue;
+    if (!isFreshLodyPresenceState(state, nowMs, ttlMs)) continue;
+    if (state.expiresAt <= nowMs) continue;
     if (!latest || state.updatedAt > latest.updatedAt) {
       latest = state;
     }

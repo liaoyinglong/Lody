@@ -497,7 +497,10 @@ import {
   SessionConversationPageHeader,
 } from './session-conversation-page';
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
-import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
+import {
+  sessionKeepalivePresenceAtomFamily,
+  sessionLivePresenceAtomFamily,
+} from '@/atoms/presence';
 import {
   resolveUnstartedTrailingDispatchAtMs,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
@@ -1036,7 +1039,7 @@ import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { canShowSubscriptionRateLimits, summarizeSessionTokenUsage } from '@/lib/session-usage';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
 type ActionId = 'copy-path';
@@ -2908,6 +2911,7 @@ export const SessionChatInterface = memo(
     const localHomeDir = useAtomValue(localHomeDirAtom);
     const liveSessionPresence = useAtomValue(sessionLivePresenceAtomFamily(session.id));
     const liveSessionStatus = liveSessionPresence?.status ?? null;
+    const sessionKeepalivePresence = useAtomValue(sessionKeepalivePresenceAtomFamily(session.id));
     const isLocalSession = !!localMachineId && session.machineId === localMachineId;
     const automationContent = {
       mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext',
@@ -3395,8 +3399,7 @@ export const SessionChatInterface = memo(
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab &&
-            canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
         ),
       [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
     );
@@ -4024,6 +4027,10 @@ export const SessionChatInterface = memo(
 
     /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
     const sessionHistory = sessionTailHistory;
+    const sessionTokenUsageSummary = useMemo(
+      () => summarizeSessionTokenUsage(sessionHistory, session.keepaliveTokenUsage),
+      [sessionHistory, session.keepaliveTokenUsage]
+    );
     usePluginTurnEvents(
       workspaceId,
       session,
@@ -6625,12 +6632,7 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
-          notifyPrMergeError(
-            latestPrIsGitLab ? 'gitlab' : 'github',
-            targetPrNumber,
-            error,
-            t
-          );
+          notifyPrMergeError(latestPrIsGitLab ? 'gitlab' : 'github', targetPrNumber, error, t);
         }
       },
       [
@@ -8490,10 +8492,7 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider
-        onOpenPrTab={markdownPrLinkHandler}
-        canOpenPrTab={canOpenTargetInApp}
-      >
+      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (
@@ -8980,6 +8979,49 @@ export const SessionChatInterface = memo(
                             : undefined
                         }
                         diffStat={infoBarDiffStat}
+                        cacheKeepalive={
+                          sessionKeepalivePresence
+                            ? {
+                                expiresAt: sessionKeepalivePresence.expiresAt,
+                                lastPingAt: sessionKeepalivePresence.lastPingAt,
+                                pingCount: sessionKeepalivePresence.pingCount,
+                              }
+                            : null
+                        }
+                        cacheKeepaliveControl={
+                          runtime &&
+                          (composerTarget.agentType === 'antigravity' ||
+                            session.agentType === 'antigravity' ||
+                            sessionKeepalivePresence ||
+                            session.cacheKeepaliveEnabled === false)
+                            ? {
+                                enabled: session.cacheKeepaliveEnabled !== false,
+                                isTurnActive:
+                                  liveSessionStatus?.type === 'running' ||
+                                  liveSessionStatus?.type === 'initializing' ||
+                                  liveSessionStatus?.type === 'requestPermission',
+                                lastTurnEndedAt: session.lastMessageAt ?? null,
+                                machineOffline: sessionMachineOnlineStatus === 'offline',
+                                onToggle: (enabled: boolean) => {
+                                  void updateSessionMetadata(session.id, {
+                                    cacheKeepaliveEnabled: enabled,
+                                  }).catch((error: unknown) =>
+                                    toast.error(
+                                      error instanceof Error ? error.message : String(error)
+                                    )
+                                  );
+                                },
+                              }
+                            : null
+                        }
+                        telemetry={{
+                          contextWindowUsage: session.contextWindowUsage,
+                          rateLimits: sessionRateLimits,
+                          agentType: composerTarget.agentType,
+                          agentConfigId: composerTarget.agentConfigId,
+                          modelId: selectedModelId,
+                          tokenUsage: sessionTokenUsageSummary,
+                        }}
                         historySync={historySync}
                         // Desktop only: mobile already shows catch-up in its header.
                         syncStatus={
