@@ -40,7 +40,8 @@ export function composerContributions(workspace: string, pluginId: string, signa
   }
   const removeInlineAttachments = () => {
     const next = inlineAttachmentsEntries.filter(
-      (entry) => !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
+      (entry) =>
+        !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
     );
     if (next.length !== inlineAttachmentsEntries.length) {
       inlineAttachmentsEntries = next;
@@ -75,7 +76,11 @@ export function composerContributions(workspace: string, pluginId: string, signa
         if (pluginSafeMode()) return;
         const filtered = inlineAttachmentsEntries.filter(
           (entry) =>
-            !(entry.workspace === workspace && entry.pluginId === pluginId && entry.signal === signal)
+            !(
+              entry.workspace === workspace &&
+              entry.pluginId === pluginId &&
+              entry.signal === signal
+            )
         );
         inlineAttachmentsEntries = policy
           ? [...filtered, { workspace, pluginId, signal, policy }]
@@ -88,6 +93,13 @@ export function composerContributions(workspace: string, pluginId: string, signa
 export function slashContributions(workspace: string) {
   return [...slash].filter((e) => e.workspace === workspace).map((e) => e.value);
 }
+
+export const DEFAULT_INLINE_ATTACHMENTS_POLICY: ComposerInlineAttachmentsPolicy = {
+  enabled: true,
+  autoInsert: 'paste-and-drop',
+  chipDetail: 'smart',
+  atMenuMode: 'top-flat',
+};
 
 export function getComposerInlineAttachmentsPolicy(
   workspace: string | null | undefined
@@ -104,19 +116,20 @@ export function getComposerInlineAttachmentsPolicy(
 
 export function useComposerInlineAttachmentsPolicy(
   workspace: string | null | undefined
-): ComposerInlineAttachmentsPolicy | null {
+): ComposerInlineAttachmentsPolicy {
   const internalExtensionsEnabled = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const entries = useSyncExternalStore(
     subscribeInlineAttachments,
     getInlineAttachmentsSnapshot,
     getInlineAttachmentsSnapshot
   );
-  if (!internalExtensionsEnabled || !workspace || pluginSafeMode()) return null;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i]!;
-    if (entry.workspace === workspace && !entry.signal.aborted && entry.policy.enabled) {
-      return entry.policy;
+  if (internalExtensionsEnabled && workspace && !pluginSafeMode()) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (entry.workspace === workspace && !entry.signal.aborted && entry.policy.enabled) {
+        return entry.policy;
+      }
     }
   }
-  return null;
+  return DEFAULT_INLINE_ATTACHMENTS_POLICY;
 }
