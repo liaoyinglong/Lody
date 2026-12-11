@@ -57,6 +57,12 @@ export type LocalProjectWorkingTreeState = {
   conflicted: boolean;
 };
 
+export type LocalProjectWorktreeInfo = {
+  path: string;
+  branch: string | null;
+  isMain: boolean;
+};
+
 export type LocalProjectGitState =
   | { git: false }
   | {
@@ -64,6 +70,7 @@ export type LocalProjectGitState =
       currentBranch: string | null;
       defaultBranch: string | null;
       branches: string[];
+      worktrees?: LocalProjectWorktreeInfo[];
       githubRepoFullName: string | null;
       /** Provider-neutral remote repository identity (GitHub or GitLab, including self-hosted). */
       remoteRepo?: RemoteRepoRef | null;
@@ -97,6 +104,7 @@ export type LocalProjectBranchListResult =
       defaultBranch: string | null;
       pinnedBranches: string[];
       branches: string[];
+      worktrees?: LocalProjectWorktreeInfo[];
       truncated: boolean;
       nextCursor?: string;
       totalCount: number;
@@ -179,6 +187,8 @@ export type ProjectRef =
       remoteRepo?: RemoteRepoRef;
       /** When true, create the session in an isolated git worktree for this local project. */
       useWorktree?: boolean;
+      /** Existing external git worktree path under this local project's repository (never GC'd). */
+      worktreePath?: string;
     };
 
 export type LocalProjectMeta = {
@@ -332,6 +342,7 @@ export function resolveProjectFromSessionMeta(
             githubRepoFullName?: unknown;
             remoteRepo?: unknown;
             useWorktree?: unknown;
+            worktreePath?: unknown;
           }
       )
     | undefined;
@@ -361,6 +372,7 @@ export function resolveProjectFromSessionMeta(
       getTrimmedNonEmptyString(rawProject.githubRepoFullName) ??
       getTrimmedNonEmptyString(meta?.repoFullName);
     const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
+    const worktreePath = getTrimmedNonEmptyString(rawProject.worktreePath);
     return {
       kind: 'local',
       localProjectId: localProjectId as LocalProjectId,
@@ -370,6 +382,7 @@ export function resolveProjectFromSessionMeta(
       ...(typeof rawProject.useWorktree === 'boolean'
         ? { useWorktree: rawProject.useWorktree }
         : {}),
+      ...(worktreePath && rawProject.useWorktree !== true ? { worktreePath } : {}),
     };
   }
 

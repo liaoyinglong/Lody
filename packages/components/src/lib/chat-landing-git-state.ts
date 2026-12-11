@@ -3,6 +3,7 @@ import type {
   LocalProjectGitState,
   LocalProjectId,
   LocalProjectMeta,
+  LocalProjectWorktreeInfo,
   MachineId,
   MachineMeta,
   RemoteRepoRef,
@@ -21,6 +22,7 @@ export type LocalProjectObservedGitState =
       defaultBranch: string | null;
       pinnedBranches: string[];
       branches: string[];
+      worktrees?: LocalProjectWorktreeInfo[];
       truncated: boolean;
       nextCursor?: string;
       totalCount: number;
@@ -93,6 +95,7 @@ export function toObservedLocalProjectGitState(
     defaultBranch: result.defaultBranch,
     pinnedBranches,
     branches: result.branches,
+    ...(result.worktrees ? { worktrees: result.worktrees } : {}),
     truncated: result.truncated,
     ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     totalCount: result.totalCount,

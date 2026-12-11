@@ -656,6 +656,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       githubRepoFullName: z.string().trim().min(1).optional(),
       remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
+      worktreePath: SharedOptionalStringSchema,
     })
     .strict(),
 ]);
@@ -3046,6 +3047,17 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
     .object({
       git: z.literal(true),
       branches: z.array(SharedStringSchema),
+      worktrees: z
+        .array(
+          z
+            .object({
+              path: SharedStringSchema,
+              branch: z.string().nullable(),
+              isMain: z.boolean(),
+            })
+            .strict()
+        )
+        .optional(),
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
@@ -3084,6 +3096,17 @@ export const LocalProjectBranchListResultSchema = z.discriminatedUnion('git', [
       defaultBranch: z.string().nullable(),
       pinnedBranches: z.array(SharedStringSchema),
       branches: z.array(SharedStringSchema),
+      worktrees: z
+        .array(
+          z
+            .object({
+              path: SharedStringSchema,
+              branch: z.string().nullable(),
+              isMain: z.boolean(),
+            })
+            .strict()
+        )
+        .optional(),
       truncated: z.boolean(),
       nextCursor: SharedOptionalStringSchema,
       totalCount: z.number().int().nonnegative(),
@@ -4508,6 +4531,9 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
     : undefined;
   const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
+  const localWorktreePath = projectRecord
+    ? getTrimmedString(projectRecord.worktreePath)
+    : undefined;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
   if (branch && repoFullName) {
@@ -4520,6 +4546,9 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
       ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
+      ...(localWorktreePath && localUseWorktree !== true
+        ? { worktreePath: localWorktreePath }
+        : {}),
     };
   }
 

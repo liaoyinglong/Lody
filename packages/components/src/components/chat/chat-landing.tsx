@@ -316,6 +316,9 @@ const landingStyles = stylex.create({
     flexShrink: 0,
     color: colors.tertiaryLabel,
   },
+  existingWorktreeContent: {
+    width: 'min(28rem, 90vw)',
+  },
   inlineTrigger: {
     minHeight: themeSpace[11],
     borderRadius: field.radiusMedium,
@@ -1622,6 +1625,10 @@ function WorkspaceChatLanding({
     useState<LocalProjectBranchSelection | null>(null);
   const [selectedWorkdirModeState, setSelectedWorkdirModeState] =
     useState<LocalProjectWorkdirModeSelection | null>(null);
+  const [selectedExistingWorktreeState, setSelectedExistingWorktreeState] = useState<{
+    localProjectId: string;
+    path: string;
+  } | null>(null);
   const [loadingLocalGitState, setLoadingLocalGitState] = useState(false);
   const [loadingMoreLocalBranches, setLoadingMoreLocalBranches] = useState(false);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
@@ -1782,10 +1789,38 @@ function WorkspaceChatLanding({
   const worktreeAvailable = getLocalProjectWorktreeAvailability(activeLocalGitState);
   const effectiveWorkdirMode: WorkdirMode =
     selectedWorkdirMode === 'worktree' && worktreeAvailable ? 'worktree' : 'local';
+  const existingWorktrees = useMemo(
+    () =>
+      activeLocalGitState?.git
+        ? (activeLocalGitState.worktrees ?? []).filter((worktree) => !worktree.isMain)
+        : [],
+    [activeLocalGitState]
+  );
+  const selectedExistingWorktree = useMemo(() => {
+    if (
+      effectiveWorkdirMode === 'worktree' ||
+      !activeLocalProjectId ||
+      selectedExistingWorktreeState?.localProjectId !== activeLocalProjectId
+    ) {
+      return null;
+    }
+    return (
+      existingWorktrees.find((worktree) => worktree.path === selectedExistingWorktreeState.path) ??
+      null
+    );
+  }, [
+    activeLocalProjectId,
+    effectiveWorkdirMode,
+    existingWorktrees,
+    selectedExistingWorktreeState,
+  ]);
   const handleWorkdirModeChange = useCallback(
     (mode: WorkdirMode) => {
       if (!activeLocalProjectId) return;
       setSelectedWorkdirModeState({ localProjectId: activeLocalProjectId, mode });
+      if (mode === 'worktree') {
+        setSelectedExistingWorktreeState(null);
+      }
     },
     [activeLocalProjectId]
   );
@@ -3966,10 +4001,19 @@ function WorkspaceChatLanding({
         project = {
           kind: 'local',
           localProjectId: selectedLocalProject.localProjectId,
-          ...(localWorktreeBranch ? { branch: localWorktreeBranch } : {}),
           ...(githubRepoFullName ? { githubRepoFullName } : {}),
           ...(remoteRepo ? { remoteRepo } : {}),
-          ...(effectiveWorkdirMode === 'worktree' ? { useWorktree: true } : {}),
+          ...(selectedExistingWorktree
+            ? {
+                worktreePath: selectedExistingWorktree.path,
+                ...(selectedExistingWorktree.branch
+                  ? { branch: selectedExistingWorktree.branch }
+                  : {}),
+              }
+            : {
+                ...(localWorktreeBranch ? { branch: localWorktreeBranch } : {}),
+                ...(effectiveWorkdirMode === 'worktree' ? { useWorktree: true } : {}),
+              }),
         };
         repoFullNameForMentions = githubRepoFullName ?? undefined;
       } else if (contextType === 'github' && selectedRepo) {
@@ -4651,6 +4695,61 @@ function WorkspaceChatLanding({
           )?.project.name ?? member.source.localProjectId),
     [visibleLocalProjectMap]
   );
+  const existingWorktreePickerNode =
+    contextType === 'local' &&
+    selectedLocalProject &&
+    effectiveWorkdirMode !== 'worktree' &&
+    existingWorktrees.length > 0 ? (
+      <span {...stylex.props(landingStyles.branchSlot)}>
+        <BranchSelector
+          key={`existing-worktree:${selectedLocalProject.localProjectId}`}
+          value={selectedExistingWorktree ? selectedExistingWorktree.path : '__main__'}
+          onChange={(nextValue) => {
+            if (!activeLocalProjectId) return;
+            if (nextValue === '__main__') {
+              setSelectedExistingWorktreeState(null);
+            } else {
+              setSelectedExistingWorktreeState({
+                localProjectId: activeLocalProjectId,
+                path: nextValue,
+              });
+            }
+          }}
+          options={[
+            {
+              value: '__main__',
+              label:
+                activeLocalGitState?.git && activeLocalGitState.currentBranch
+                  ? `${t('chat.workdir.mainDirectory', 'Main directory')} (${getLocalProjectBranchLabel(
+                      activeLocalGitState.currentBranch,
+                      {
+                        local: t('chat.branchLocal'),
+                        remote: t('chat.branchRemote'),
+                      }
+                    )})`
+                  : t('chat.workdir.mainDirectory', 'Main directory'),
+            },
+            ...existingWorktrees.map((worktree) => {
+              const branchLabel =
+                worktree.branch ?? t('chat.workdir.detachedHead', 'Detached HEAD');
+              const segments = worktree.path.split(/[/\\]/).filter(Boolean);
+              const shortPath =
+                segments.length > 2 ? `…/${segments.slice(-2).join('/')}` : worktree.path;
+              return {
+                value: worktree.path,
+                label: `${branchLabel} · ${shortPath}`,
+              };
+            }),
+          ]}
+          placeholder={t('chat.workdir.existingWorktree', 'Existing worktree')}
+          searchPlaceholder={t('chat.workdir.searchWorktrees', 'Search worktrees')}
+          emptyText={t('chat.workdir.noWorktrees', 'No worktrees found')}
+          xstyle={landingStyles.branchTrigger}
+          contentXstyle={landingStyles.existingWorktreeContent}
+        />
+      </span>
+    ) : null;
+
   const branchWorktreePill = selectedProjectGroup ? (
     <ProjectGroupMemberList
       members={selectedProjectGroup.members}
@@ -4658,12 +4757,16 @@ function WorkspaceChatLanding({
       canClone={canCloneProjectRepositories}
       labelOf={projectMemberLabel}
     />
-  ) : branchSelectorNode || topWorktreeNode ? (
+  ) : branchSelectorNode || topWorktreeNode || existingWorktreePickerNode ? (
     <div
       {...stylex.props(composerSurface.contextPill, isEmbedded && composerSurface.contextPillFixed)}
     >
       {branchSelectorNode}
-      {branchSelectorNode && topWorktreeNode ? (
+      {branchSelectorNode && (existingWorktreePickerNode || topWorktreeNode) ? (
+        <span aria-hidden="true" {...stylex.props(composerSurface.contextPillDivider)} />
+      ) : null}
+      {existingWorktreePickerNode}
+      {existingWorktreePickerNode && topWorktreeNode ? (
         <span aria-hidden="true" {...stylex.props(composerSurface.contextPillDivider)} />
       ) : null}
       {topWorktreeNode}

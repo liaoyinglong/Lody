@@ -8,6 +8,7 @@ import type {
   LocalProjectId,
   LocalProjectListBranchesOptions,
   LocalProjectWorkingTreeState,
+  LocalProjectWorktreeInfo,
 } from '../project';
 import {
   extractUnmatchedRemoteHost,
@@ -1298,12 +1299,17 @@ function listLocalProjectBranchesPageAtRootPathImpl(
     const pageBranches = matchedSelectors.slice(offset, offset + limit);
     const nextOffset = offset + pageBranches.length;
     const truncated = nextOffset < totalCount;
+    const worktrees =
+      offset === 0 && !normalizedQuery
+        ? yield* listLocalProjectWorktreesNormalizedImpl(normalizedRootPath)
+        : undefined;
     return {
       git: true,
       currentBranch: inspected.currentBranch,
       defaultBranch: inspected.defaultBranch,
       pinnedBranches,
       branches: pageBranches,
+      ...(worktrees ? { worktrees } : {}),
       truncated,
       ...(truncated ? { nextCursor: String(nextOffset) } : {}),
       totalCount,
@@ -1487,6 +1493,112 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
   });
 }
 
+function parseGitWorktreeListPorcelain(
+  stdout: string,
+  normalizedRootPath: string
+): LocalProjectWorktreeInfo[] {
+  let rootRealPath = normalizedRootPath;
+  try {
+    rootRealPath = fs.realpathSync(normalizedRootPath);
+  } catch {
+    rootRealPath = normalizedRootPath;
+  }
+
+  const results: LocalProjectWorktreeInfo[] = [];
+  const blocks = stdout.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const lines = block
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    let worktreePath: string | null = null;
+    let branch: string | null = null;
+    let isBare = false;
+    let prunable = false;
+    for (const line of lines) {
+      if (line.startsWith('worktree ')) {
+        worktreePath = line.slice('worktree '.length).trim();
+      } else if (line.startsWith('branch ')) {
+        const ref = line.slice('branch '.length).trim();
+        branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+      } else if (line === 'bare') {
+        isBare = true;
+      } else if (line.startsWith('prunable')) {
+        prunable = true;
+      }
+    }
+    if (!worktreePath || isBare || prunable) continue;
+
+    let resolvedPath = path.resolve(worktreePath);
+    try {
+      resolvedPath = fs.realpathSync(resolvedPath);
+    } catch {
+      continue;
+    }
+    if (/[/\\]\.lody[^/\\]*[/\\]repos[/\\].*[/\\]worktrees[/\\]/.test(resolvedPath)) continue;
+
+    results.push({
+      path: resolvedPath,
+      branch,
+      isMain: resolvedPath === rootRealPath,
+    });
+  }
+  return results;
+}
+
+function listLocalProjectWorktreesNormalizedImpl(
+  normalizedRootPath: string
+): Effect.Effect<LocalProjectWorktreeInfo[], LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const result = yield* runGitCommandImpl(normalizedRootPath, [
+      'worktree',
+      'list',
+      '--porcelain',
+    ]);
+    if (result.status !== 0) {
+      return [];
+    }
+    return parseGitWorktreeListPorcelain(result.stdout, normalizedRootPath);
+  });
+}
+
+function resolveLocalProjectExistingWorktreeAtRootPathImpl(
+  rootPath: string,
+  worktreePath: string
+): Effect.Effect<LocalProjectWorktreeInfo, LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
+    const trimmedCandidate = worktreePath.trim();
+    if (!trimmedCandidate) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({ message: 'Existing worktree path is required.' })
+      );
+    }
+    let candidateRealPath: string;
+    try {
+      candidateRealPath = fs.realpathSync(path.resolve(trimmedCandidate));
+    } catch {
+      return yield* Effect.fail(
+        new LocalProjectGitError({
+          message: `Selected worktree directory does not exist: ${trimmedCandidate}`,
+        })
+      );
+    }
+    const worktrees = yield* listLocalProjectWorktreesNormalizedImpl(normalizedRootPath);
+    const matched = worktrees.find((entry) => entry.path === candidateRealPath);
+    if (!matched) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({
+          message: `Directory is not an active worktree of this project: ${trimmedCandidate}`,
+        })
+      );
+    }
+    return matched;
+  });
+}
+
 function getLocalProjectGitStateAtRootPathImpl(
   rootPath: string,
   options?: { gitHostInstances?: readonly GitHostInstanceDescriptor[] }
@@ -1500,7 +1612,7 @@ function getLocalProjectGitStateAtRootPathImpl(
       [listGitRemotesImpl(normalizedRootPath), readCommittedHeadBranchNameImpl(normalizedRootPath)],
       { concurrency: 'unbounded' }
     );
-    const [inspected, probedRemote] = yield* Effect.all(
+    const [inspected, probedRemote, worktrees] = yield* Effect.all(
       [
         inspectLocalProjectBranchesNormalizedImpl(normalizedRootPath, remotes, currentBranchName),
         probeRemoteRepoNormalizedImpl(
@@ -1509,12 +1621,14 @@ function getLocalProjectGitStateAtRootPathImpl(
           currentBranchName,
           options?.gitHostInstances
         ),
+        listLocalProjectWorktreesNormalizedImpl(normalizedRootPath),
       ],
       { concurrency: 'unbounded' }
     );
     return {
       git: true,
       branches: inspected.alphabeticalBranches,
+      worktrees,
       currentBranch: inspected.currentBranch,
       defaultBranch: inspected.defaultBranch,
       githubRepoFullName: probedRemote?.githubRepoFullName ?? null,
@@ -1755,6 +1869,7 @@ const kernel = {
   listLocalProjectBranchesAtRootPath: listLocalProjectBranchesPageAtRootPathImpl,
   getLocalProjectWorkingTreeAtRootPath: getLocalProjectWorkingTreeAtRootPathImpl,
   getLocalProjectGitStateAtRootPath: getLocalProjectGitStateAtRootPathImpl,
+  resolveLocalProjectExistingWorktreeAtRootPath: resolveLocalProjectExistingWorktreeAtRootPathImpl,
   checkoutLocalProjectBranchAtRootPath: checkoutLocalProjectBranchAtRootPathImpl,
 };
 type LocalProjectApi = {
@@ -1807,6 +1922,8 @@ export const LocalProjectsLive = Layer.effect(
         provide(getLocalProjectWorkingTreeAtRootPathImpl(...args)),
       getLocalProjectGitStateAtRootPath: (...args) =>
         provide(getLocalProjectGitStateAtRootPathImpl(...args)),
+      resolveLocalProjectExistingWorktreeAtRootPath: (...args) =>
+        provide(resolveLocalProjectExistingWorktreeAtRootPathImpl(...args)),
       checkoutLocalProjectBranchAtRootPath: (...args) =>
         provide(checkoutLocalProjectBranchAtRootPathImpl(...args)),
     });
@@ -1991,6 +2108,14 @@ export const localProjectsLegacy = {
   getLocalProjectGitStateAtRootPath: (
     ...args: Parameters<typeof getLocalProjectGitStateAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(getLocalProjectGitStateAtRootPath(...args)),
+  resolveLocalProjectExistingWorktreeAtRootPath: (
+    ...args: Parameters<typeof resolveLocalProjectExistingWorktreeAtRootPathImpl>
+  ) =>
+    runLocalProjectPromiseLegacy(
+      Effect.flatMap(LocalProjects, (projects) =>
+        projects.resolveLocalProjectExistingWorktreeAtRootPath(...args)
+      )
+    ),
   checkoutLocalProjectBranchAtRootPath: (
     ...args: Parameters<typeof checkoutLocalProjectBranchAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(checkoutLocalProjectBranchAtRootPath(...args)),

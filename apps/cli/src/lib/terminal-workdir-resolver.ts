@@ -107,6 +107,9 @@ async function resolveTerminalWorkdirForSession(
         isDirectory
       );
     }
+    if (project.worktreePath) {
+      return requireExistingDirectory(project.worktreePath, isDirectory);
+    }
     return requireExistingDirectory(rootPath, isDirectory);
   }
 
